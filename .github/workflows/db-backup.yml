@@ -1,0 +1,83 @@
+name: Nightly database backup
+
+# Copies the production Postgres database every night, locks the copy with a
+# password (AES-256), and keeps it as a downloadable artifact for 90 days.
+# Setup: add two repository secrets (Settings -> Secrets and variables -> Actions):
+#   BACKUP_DATABASE_URL  Railway Postgres -> Variables -> DATABASE_PUBLIC_URL
+#   BACKUP_PASSWORD      a long password only you know (needed to open a backup)
+# Restore steps are in DEPLOY.md ("Database backups").
+
+on:
+  schedule:
+    - cron: "17 7 * * *" # every day at 07:17 UTC (2:17 AM US Eastern)
+  workflow_dispatch: {} # "Run workflow" button for an on-demand backup
+
+permissions:
+  contents: read
+
+concurrency:
+  group: db-backup
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      DB_URL: ${{ secrets.BACKUP_DATABASE_URL }}
+      BACKUP_PASSWORD: ${{ secrets.BACKUP_PASSWORD }}
+    steps:
+      - name: Check setup
+        id: setup
+        run: |
+          if [ -z "$DB_URL" ] || [ -z "$BACKUP_PASSWORD" ]; then
+            echo "::warning::Backups are not set up yet: add the BACKUP_DATABASE_URL and BACKUP_PASSWORD secrets."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          elif [ "${#BACKUP_PASSWORD}" -lt 12 ]; then
+            echo "::error::BACKUP_PASSWORD must be at least 12 characters."
+            exit 1
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install PostgreSQL 17 client
+        if: steps.setup.outputs.ready == 'true'
+        run: |
+          sudo apt-get install -y -qq postgresql-common >/dev/null
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y >/dev/null
+          sudo apt-get install -y -qq postgresql-client-17 >/dev/null
+          /usr/lib/postgresql/17/bin/pg_dump --version
+
+      - name: Dump, verify and encrypt
+        if: steps.setup.outputs.ready == 'true'
+        run: |
+          set -euo pipefail
+          umask 077
+          stamp=$(date -u +%Y%m%d-%H%M)
+          echo "STAMP=$stamp" >> "$GITHUB_ENV"
+          mkdir -p out
+          # Row-level security is FORCEd on tenant tables, so only the database superuser (the "postgres"
+          # user in Railway's DATABASE_PUBLIC_URL) can copy every workspace.
+          if ! /usr/lib/postgresql/17/bin/pg_dump --dbname="$DB_URL" --format=custom --no-owner \
+            --file=dump.pgdump; then
+            echo "::error::pg_dump failed. Check BACKUP_DATABASE_URL is Railway's DATABASE_PUBLIC_URL (user postgres)."
+            exit 1
+          fi
+          # A backup that cannot be read is worse than none: check it lists cleanly before keeping it.
+          tables=$(/usr/lib/postgresql/17/bin/pg_restore --list dump.pgdump | grep -c " TABLE DATA " || true)
+          if [ "$tables" -lt 5 ]; then echo "::error::Backup looks empty ($tables tables)"; exit 1; fi
+          echo "Backed up $tables tables, $(du -h dump.pgdump | cut -f1) before encryption."
+          gpg --batch --yes --quiet --symmetric --cipher-algo AES256 --passphrase-fd 3 \
+            --output "out/axiom-db-$stamp.pgdump.gpg" dump.pgdump 3<<<"$BACKUP_PASSWORD"
+          rm -f dump.pgdump
+          sha256sum out/*.gpg
+
+      - name: Keep for 90 days
+        if: steps.setup.outputs.ready == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: axiom-db-${{ env.STAMP }}
+          path: out/*.gpg
+          retention-days: 90
+          if-no-files-found: error
+          compression-level: 0

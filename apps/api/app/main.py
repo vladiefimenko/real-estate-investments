@@ -18,6 +18,7 @@ from .routers import (
     analysis,
     analyst_settings,
     auth,
+    backup,
     branding,
     data_room,
     documents,
@@ -123,7 +124,7 @@ def create_app() -> FastAPI:
               branding.router, insights.router, views.router,
               analyst_settings.router, waterfall.router,
               portfolio.router, notifications.router, versions.router,
-              data_room.router):
+              data_room.router, backup.router):
         app.include_router(r, prefix="/api")
     return app
 
