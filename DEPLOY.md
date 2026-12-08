@@ -49,3 +49,36 @@ From then on, every merge to `main` redeploys automatically.
 
 Do not change `AXIOM_SECRET_KEY` after the first deploy: it signs logins and encrypts the stored
 documents, so changing it would make existing uploads unreadable.
+
+## Database backups
+
+Two independent copies, both stored outside the hosting provider:
+
+1. **Nightly (automatic).** `.github/workflows/db-backup.yml` copies the whole Postgres
+   database every night, encrypts it with AES-256, and keeps each copy for 90 days under
+   GitHub → Actions → *Nightly database backup* → a run → **Artifacts**.
+   One-time setup (GitHub → Settings → Secrets and variables → Actions → New repository secret):
+   - `BACKUP_DATABASE_URL`: Railway → Postgres → Variables → `DATABASE_PUBLIC_URL`
+     (it must be the `postgres` user: row-level security stops any other role copying every workspace)
+   - `BACKUP_PASSWORD`: a long password (12+ characters). Without it a backup cannot be opened.
+2. **On demand.** Owners: Settings → Backup → **Download backup** gives a ZIP of the workspace's
+   records (JSON) and original uploaded documents.
+
+Also store `AXIOM_SECRET_KEY` (and `AXIOM_STORAGE_ENCRYPTION_KEY`, if set) from Railway → the app
+service → Variables in a password manager: uploaded files inside the nightly database copy are
+encrypted with it.
+
+### Restoring a nightly backup
+
+```bash
+# 1. Unzip the artifact you downloaded, then decrypt it (asks for BACKUP_PASSWORD)
+gpg --output axiom.pgdump --decrypt axiom-db-YYYYMMDD-HHMM.pgdump.gpg
+# 2. Load it into an EMPTY database (e.g. a new Railway Postgres; use its DATABASE_PUBLIC_URL)
+pg_restore --no-owner --dbname "$NEW_DATABASE_URL" axiom.pgdump
+```
+
+If the app connects as a separate RLS-bound role (`AXIOM_DB_APP_ROLE`), create that role in the
+new database first so its table grants are restored too (otherwise pg_restore only warns about them).
+
+Then point the app's `DATABASE_URL` at the restored database and redeploy. The app's
+start script runs `alembic upgrade head`, which is a no-op on an up-to-date copy.
